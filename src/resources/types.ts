@@ -140,7 +140,8 @@ interface BaseResourceModule<TSpec, TServer> {
   ): Promise<void>;
 
   displaySpec(spec: TSpec, ctx: ApplyContext): DisplayValue;
-  displayServer(server: TServer, ctx: ApplyContext): DisplayValue;
+  /** `spec` is the declared side of an update, for fields shown only when the spec manages them. */
+  displayServer(server: TServer, ctx: ApplyContext, spec?: TSpec): DisplayValue;
 }
 
 /**
