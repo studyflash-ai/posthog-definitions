@@ -10,6 +10,7 @@ import {
   displayExperimentFromServer,
   EXPERIMENT_IDENTITY_PREFIX,
   experimentCohortRefsStale,
+  experimentDatesStale,
   experimentHash,
   experimentHashFromServer,
   experimentKeyFromServer,
@@ -66,6 +67,7 @@ export const experimentResource: CollectionResourceModule<Experiment, ServerExpe
 
   hash: experimentHash,
   isStale: (spec, server, current) =>
+    experimentDatesStale(spec, server) ||
     experimentCohortRefsStale(
       spec,
       server,
@@ -76,7 +78,7 @@ export const experimentResource: CollectionResourceModule<Experiment, ServerExpe
   prune: pruneExperiment,
 
   displaySpec: (spec, _ctx: ApplyContext) => displayExperiment(spec),
-  displayServer: (server, ctx: ApplyContext) => displayExperimentFromServer(server, ctx),
+  displayServer: (server, ctx: ApplyContext, spec) => displayExperimentFromServer(server, ctx, spec),
 
   listAll: listExperiments,
   getById: (config, id, options) => getExperiment(config, Number(id), options),

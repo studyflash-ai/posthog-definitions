@@ -55,13 +55,14 @@ export type Experiment = {
    */
   lifecycle?: ExperimentLifecycle;
   /**
-   * When the experiment started, as an ISO 8601 timestamp. Apply sends it only
-   * when it creates the experiment, so a copy in another project or instance
-   * launches at the original's start instead of at apply time. It never changes
-   * the start of an experiment that already exists.
+   * When the experiment started, as an ISO 8601 timestamp. A new experiment is
+   * created at this start, so a copy in another project or instance launches at
+   * the original's start instead of at apply time. On an existing experiment,
+   * apply patches the start when it is a different instant; leave it out to keep
+   * whatever start the server has.
    */
   startDate?: string;
-  /** When a `stopped` experiment ended. Create-only, like `startDate`. */
+  /** When a `stopped` experiment ended. Created and patched like `startDate`. */
   endDate?: string;
   /** Whether the experiment is archived (orthogonal to lifecycle). */
   archived?: boolean;

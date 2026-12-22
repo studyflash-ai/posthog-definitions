@@ -54,7 +54,7 @@ export type ExperimentCreate = {
   end_date?: string;
 };
 
-export type ExperimentUpdate = Partial<Omit<ExperimentCreate, "feature_flag_key" | "start_date" | "end_date">>;
+export type ExperimentUpdate = Partial<Omit<ExperimentCreate, "feature_flag_key">>;
 
 type ExperimentBody = components["schemas"]["Experiment"];
 type PatchedBody = components["schemas"]["PatchedExperimentWrite"];

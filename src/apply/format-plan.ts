@@ -196,7 +196,7 @@ function renderOp(
   if (resource.kind === "singleton") {
     return [header, ...renderSingletonFieldDiff(resource, op.spec, op.server, p)].join("\n");
   }
-  const before = renderLines(resource.displayServer(op.server, ctx));
+  const before = renderLines(resource.displayServer(op.server, ctx, op.spec));
   const after = renderLines(resource.displaySpec(op.spec, ctx));
   return [header, ...renderDiff(before, after, p)].join("\n");
 }

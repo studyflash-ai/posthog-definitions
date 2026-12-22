@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { diff } from "../../apply/diff.js";
 import { newApplyContext, type DesiredState } from "../types.js";
 import type { ServerCohort } from "../cohort/client.js";
@@ -12,8 +12,10 @@ import {
   buildCreatePayload,
   displayExperiment,
   displayExperimentFromServer,
+  experimentDateChanges,
   experimentHash,
   resolveCohortRefs,
+  runExperimentOp,
   validateExperiments,
 } from "./pipeline.js";
 
@@ -145,7 +147,7 @@ describe("experiment pipeline", () => {
     expect(experimentHash(desiredDraft)).not.toBe(experimentHash(desiredRunning));
   });
 
-  it("dates are create-only: adding them leaves an existing experiment unchanged", () => {
+  it("leaves dates out of the hash", () => {
     const undated = spec("onboarding", { lifecycle: "stopped", conclusion: "won" });
     const dated = spec("onboarding", {
       lifecycle: "stopped",
@@ -154,11 +156,68 @@ describe("experiment pipeline", () => {
       endDate: "2026-10-19T07:28:04Z",
     });
     expect(experimentHash(dated)).toBe(experimentHash(undated));
-    const server = serverRow(11, "onboarding", experimentHash(undated), { status: "stopped" });
+  });
+
+  function datePlan(declared: Partial<Experiment>, onServer: Partial<ServerExperiment>): string {
+    const exp = spec("onboarding", { lifecycle: "running", ...declared });
+    const server = serverRow(11, "onboarding", experimentHash(exp), { status: "running", ...onServer });
+    return diff(desiredFor({ experiments: [exp] }), currentFor([server])).get("experiments")!.ops[0]!.kind;
+  }
+
+  it("keeps an experiment unchanged when its declared start is the server's instant in another format", () => {
+    expect(datePlan({ startDate: "2026-12-17T14:05:09+01:00" }, { start_date: "2026-12-17T13:05:09.000000Z" })).toBe(
+      "unchanged",
+    );
+    expect(datePlan({ startDate: "2026-10-09T20:07:06.275Z" }, { start_date: "2026-10-09T20:07:06.275000Z" })).toBe(
+      "unchanged",
+    );
+  });
+
+  it("updates an experiment whose server start differs from the declared one", () => {
+    expect(datePlan({ startDate: "2026-12-17T13:05:09Z" }, { start_date: "2026-12-10T09:00:00Z" })).toBe("update");
+  });
+
+  it("updates a stopped experiment whose server end differs from the declared one", () => {
+    const dates = { startDate: "2026-10-09T20:07:06Z", endDate: "2026-10-19T07:28:04Z" };
     expect(
-      diff(desiredFor({ experiments: [dated] }), currentFor([server])).get("experiments")!.ops[0]!
-        .kind,
-    ).toBe("unchanged");
+      datePlan(
+        { lifecycle: "stopped", conclusion: "won", ...dates },
+        { status: "stopped", start_date: "2026-10-09T20:07:06Z", end_date: "2026-10-20T00:00:00Z" },
+      ),
+    ).toBe("update");
+  });
+
+  it("leaves an undeclared start alone", () => {
+    expect(datePlan({}, { start_date: "2026-12-10T09:00:00Z" })).toBe("unchanged");
+  });
+
+  it("patches only the declared dates that differ", () => {
+    const server = serverRow(11, "onboarding", "h", {
+      start_date: "2026-10-09T20:07:06.000000Z",
+      end_date: "2026-10-20T00:00:00Z",
+    });
+    expect(
+      experimentDateChanges(
+        spec("onboarding", { startDate: "2026-10-09T20:07:06Z", endDate: "2026-10-19T07:28:04Z" }),
+        server,
+      ),
+    ).toEqual({ end_date: "2026-10-19T07:28:04Z" });
+    expect(experimentDateChanges(spec("onboarding"), server)).toEqual({});
+  });
+
+  it("shows declared dates on both sides of the plan, and undeclared ones on neither", () => {
+    const server = serverRow(11, "onboarding", "h", { status: "running", start_date: "2026-12-10T09:00:00.000000Z" });
+    const dated = spec("onboarding", { lifecycle: "running", startDate: "2026-12-17T14:05:09+01:00" });
+    const rows = (display: unknown) => JSON.stringify(display).match(/"start_date",\{[^}]*\}/g);
+    expect(rows(displayExperimentFromServer(server, undefined, dated))).toEqual([
+      '"start_date",{"kind":"scalar","value":"\\"2026-12-10T09:00:00.000Z\\""}',
+    ]);
+    expect(rows(displayExperiment(dated))).toEqual([
+      '"start_date",{"kind":"scalar","value":"\\"2026-12-17T13:05:09.000Z\\""}',
+    ]);
+    const undated = spec("onboarding", { lifecycle: "running" });
+    expect(rows(displayExperimentFromServer(server, undefined, undated))).toBeNull();
+    expect(rows(displayExperiment(undated))).toBeNull();
   });
 
   it("create leaves the flag's own config out of parameters", () => {
@@ -431,5 +490,51 @@ describe("experiment cohort references", () => {
     const pick = (display: unknown) => JSON.stringify(display).match(/\{[^{}]*internal-users[^{}]*\}/g);
     expect(pick(displayExperimentFromServer(server, ctx))).toEqual(pick(displayExperiment(excluding(internal))));
     expect(pick(displayExperiment(excluding(internal)))).toHaveLength(2);
+  });
+});
+
+describe("experiment date patches", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const config = { host: "https://posthog.example.com", projectId: "1", apiKey: "phx_test" };
+
+  function patchesFor(exp: Experiment, server: ServerExperiment): Promise<unknown[]> {
+    const patches: unknown[] = [];
+    let row: Record<string, unknown> = { ...server };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: Request) => {
+        if (input.method === "PATCH") {
+          const body = (await input.json()) as Record<string, unknown>;
+          patches.push(body);
+          row = { ...row, ...body };
+        }
+        return new Response(JSON.stringify(row), { status: 200, headers: { "Content-Type": "application/json" } });
+      }),
+    );
+    return runExperimentOp(config, { kind: "update", spec: exp, server }, newApplyContext()).then(() => patches);
+  }
+
+  it("patches a running experiment's start to the declared instant after the update", async () => {
+    const exp = spec("onboarding", { lifecycle: "running", startDate: "2026-12-17T13:05:09Z" });
+    const server = serverRow(11, "onboarding", experimentHash(exp), {
+      status: "running",
+      start_date: "2026-12-10T09:00:00Z",
+    });
+    const patches = await patchesFor(exp, server);
+    expect(patches).toHaveLength(2);
+    expect(patches[0]).not.toHaveProperty("start_date");
+    expect(patches[1]).toEqual({ start_date: "2026-12-17T13:05:09Z" });
+  });
+
+  it("sends no date patch when the declared start is already the server's", async () => {
+    const exp = spec("onboarding", { lifecycle: "running", name: "Renamed", startDate: "2026-12-17T13:05:09Z" });
+    const server = serverRow(11, "onboarding", "old-hash", {
+      status: "running",
+      start_date: "2026-12-17T13:05:09.000000Z",
+    });
+    const patches = await patchesFor(exp, server);
+    expect(patches).toHaveLength(1);
+    expect(patches[0]).not.toHaveProperty("start_date");
   });
 });

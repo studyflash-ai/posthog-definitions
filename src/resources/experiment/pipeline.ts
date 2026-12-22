@@ -157,6 +157,34 @@ function specForHash(spec: Experiment): unknown {
   };
 }
 
+/** An ISO 8601 timestamp as one canonical UTC string, so equal instants compare equal whatever their format. */
+function canonicalInstant(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const ms = Date.parse(value);
+  return Number.isNaN(ms) ? value : new Date(ms).toISOString();
+}
+
+type DateFields = Pick<ExperimentUpdate, "start_date" | "end_date">;
+
+/**
+ * The declared dates that differ from the server's. Dates stay out of the hash, so a date
+ * someone changed in PostHog still counts as drift; an undeclared date is left as it is.
+ */
+export function experimentDateChanges(spec: Experiment, server: ServerExperiment): DateFields {
+  const changes: DateFields = {};
+  if (spec.startDate !== undefined && canonicalInstant(spec.startDate) !== canonicalInstant(server.start_date)) {
+    changes.start_date = spec.startDate;
+  }
+  if (spec.endDate !== undefined && canonicalInstant(spec.endDate) !== canonicalInstant(server.end_date)) {
+    changes.end_date = spec.endDate;
+  }
+  return changes;
+}
+
+export function experimentDatesStale(spec: Experiment, server: ServerExperiment): boolean {
+  return Object.keys(experimentDateChanges(spec, server)).length > 0;
+}
+
 export function experimentHash(spec: Experiment): string {
   return specHash(specForHash(spec));
 }
@@ -228,7 +256,7 @@ export function buildCreatePayload(spec: Experiment, hash: string, ctx: ApplyCon
   if (spec.conclusion !== undefined) payload.conclusion = spec.conclusion;
   if (spec.conclusionComment !== undefined) payload.conclusion_comment = spec.conclusionComment;
   // A start date launches the experiment as it is created, backdated; with an end date it lands
-  // stopped. Neither is in the hash or the patch body, so existing experiments keep their dates.
+  // stopped. On an existing experiment, apply patches a declared date that differs.
   if (spec.startDate !== undefined) payload.start_date = spec.startDate;
   if (spec.endDate !== undefined) payload.end_date = spec.endDate;
   // `archived` is reached via the archive/unarchive actions, not the PATCH body.
@@ -495,7 +523,7 @@ export async function runExperimentOp(
     buildUpdatePayload(op.spec, hash, ctx),
     options,
   );
-  await applyLifecycleTransition(
+  const transitioned = await applyLifecycleTransition(
     config,
     updated.id,
     currentLifecycle(updated),
@@ -503,6 +531,9 @@ export async function runExperimentOp(
     op.spec.conclusion,
     options,
   );
+  // Dates go last: launch and end stamp the current time, which the declared dates then replace.
+  const dates = experimentDateChanges(op.spec, transitioned ?? updated);
+  if (Object.keys(dates).length > 0) await updateExperiment(config, updated.id, dates, options);
   await applyArchivedState(config, updated.id, updated.archived ?? false, desiredArchived, options);
 }
 
@@ -547,7 +578,16 @@ export function displayExperiment(spec: Experiment): DisplayValue {
     ],
     ["conclusion", scalar(spec.conclusion ?? null)],
     ["conclusion_comment", scalar(spec.conclusionComment ?? null)],
+    ...dateRows(spec, { start_date: spec.startDate, end_date: spec.endDate }),
   ]);
+}
+
+/** Only the dates the spec declares, so the plan never shows an undeclared date as removed. */
+function dateRows(spec: Experiment | undefined, dates: DateFields): Array<[string, DisplayValue]> {
+  const rows: Array<[string, DisplayValue]> = [];
+  if (spec?.startDate !== undefined) rows.push(["start_date", scalar(canonicalInstant(dates.start_date))]);
+  if (spec?.endDate !== undefined) rows.push(["end_date", scalar(canonicalInstant(dates.end_date))]);
+  return rows;
 }
 
 /** Server bodies with known cohort ids shown as keys, matching how the spec side displays them. */
@@ -560,7 +600,11 @@ function serverByCohortKey(value: unknown, ctx?: ApplyContext): unknown {
   });
 }
 
-export function displayExperimentFromServer(server: ServerExperiment, ctx?: ApplyContext): DisplayValue {
+export function displayExperimentFromServer(
+  server: ServerExperiment,
+  ctx?: ApplyContext,
+  spec?: Experiment,
+): DisplayValue {
   return obj([
     ["key", scalar(experimentKeyFromServer(server) ?? null)],
     ["name", scalar(server.name)],
@@ -583,5 +627,6 @@ export function displayExperimentFromServer(server: ServerExperiment, ctx?: Appl
     ],
     ["conclusion", scalar(server.conclusion ?? null)],
     ["conclusion_comment", scalar(server.conclusion_comment ?? null)],
+    ...dateRows(spec, { start_date: server.start_date ?? undefined, end_date: server.end_date ?? undefined }),
   ]);
 }
